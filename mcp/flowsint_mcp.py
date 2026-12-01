@@ -23,6 +23,7 @@ Config (.env; see env.example):
 import glob
 import json
 import os
+import subprocess
 import sys
 import urllib.parse
 import uuid
@@ -273,7 +274,26 @@ def tool_health(_p):
         if workers is not None:
             celery_status = {"status": "up" if workers else "down", "workers": len(workers)}
     except ApiError as exc:
-        celery_status = {"status": "unknown", "error": str(exc)[:120]}
+        # The pinned Flowsint API does not expose /api/workers. On the local
+        # Docker deployment, use the container healthcheck as the authoritative
+        # fallback instead of reporting a false "unknown" state.
+        try:
+            proc = subprocess.run(
+                ["docker", "inspect", "flowsint-celery-tgn", "--format", "{{.State.Health.Status}}"],
+                capture_output=True, text=True, timeout=15, check=False,
+            )
+            docker_health = proc.stdout.strip().lower()
+            if proc.returncode == 0 and docker_health in {"healthy", "unhealthy", "starting"}:
+                celery_status = {
+                    "status": "up" if docker_health == "healthy" else
+                              ("down" if docker_health == "unhealthy" else "starting"),
+                    "source": "docker_healthcheck",
+                    "container": "flowsint-celery-tgn",
+                }
+            else:
+                celery_status = {"status": "unknown", "error": str(exc)[:120]}
+        except (OSError, subprocess.SubprocessError):
+            celery_status = {"status": "unknown", "error": str(exc)[:120]}
 
     redis_host = ENV.get("REDIS_HOST") or "127.0.0.1"
     redis_port = int(ENV.get("REDIS_PORT") or 6379)
@@ -285,7 +305,7 @@ def tool_health(_p):
 
     allow_state = allowlist_state()
     overall = "up"
-    for st_dict in (api_status, redis_status, neo4j_status):
+    for st_dict in (api_status, celery_status, redis_status, neo4j_status):
         if st_dict.get("status") == "down":
             overall = "down"
             break

@@ -1,0 +1,202 @@
+# Transgenia-hardened, ISOLATED flowsint stack (Kelsey, 2026-06-07).
+# Derived from docker-compose.prod.yml. Changes vs upstream:
+#   - project name flowsint-prod -> flowsint-tgn
+#   - network name flowsint_network_prod -> flowsint_tgn
+#   - all container_name *-prod -> *-tgn
+#   - all volumes *_prod -> *_tgn
+#   - redis host port 6379 -> 6380 (6379 is held by langfuse-tgn-redis)
+#   - app port pinned to 127.0.0.1 (upstream bound 0.0.0.0)
+# All host port bindings are 127.0.0.1 ONLY. Secrets come from .env (gitignored).
+#
+# 2026-08-05: mem_limit agregado en cada servicio (ver memoria
+# transgenia-docker-mcp-stack-topologia-caidas) -- neo4j es el que mas margen necesita
+# (JVM), celery corre con --concurrency=10 y ya se vio en 181% CPU en reposo.
+#
+# 2026-08-20: imagenes pinneadas por digest sha256 (Kelsey). Rationale: el upstream
+# reconurge/flowsint NO publica imagenes con tag semver (los v1.2.x son solo git tags,
+# no docker tags); ghcr solo mantiene :latest. Pin por digest -> determinismo total,
+# equivalente a "pin release estable" para este repo. Digest -> git ref actual:
+#   flowsint-api sha256:42361942...cd5dabcd  =>  main @ commit around 2026-07-01
+#   flowsint-app sha256:102b0548...02f803a8  =>  main @ commit around 2026-07-01
+# Para actualizar: docker compose pull con :latest temporalmente, verificar digest
+# nuevo con `docker images --digests`, sustituir aqui, y `up -d`.
+name: flowsint-tgn
+
+services:
+  postgres:
+    image: postgres:15-alpine
+    container_name: flowsint-postgres-tgn
+    restart: "no"
+    profiles: ["flowsint-manual"]
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-flowsint}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-flowsint}
+      POSTGRES_DB: ${POSTGRES_DB:-flowsint}
+    ports:
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - pg_data_tgn:/var/lib/postgresql/data
+    networks:
+      - flowsint_network
+    mem_limit: 512m
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-flowsint}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    container_name: flowsint-redis-tgn
+    restart: "no"
+    profiles: ["flowsint-manual"]
+    ports:
+      - "127.0.0.1:6380:6379"
+    networks:
+      - flowsint_network
+    mem_limit: 256m
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  neo4j:
+    image: neo4j:5
+    container_name: flowsint-neo4j-tgn
+    restart: "no"
+    profiles: ["flowsint-manual"]
+    ports:
+      - "127.0.0.1:7474:7474"
+      - "127.0.0.1:7687:7687"
+    environment:
+      - NEO4J_AUTH=${NEO4J_USERNAME}/${NEO4J_PASSWORD}
+      - NEO4J_PLUGINS=["apoc"]
+      - NEO4J_apoc_export_file_enabled=true
+      - NEO4J_apoc_import_file_enabled=true
+      - NEO4J_apoc_import_file_use__neo4j__config=true
+    volumes:
+      - neo4j_data_tgn:/data
+      - neo4j_logs_tgn:/logs
+      - neo4j_import_tgn:/var/lib/neo4j/import
+      - neo4j_plugins_tgn:/plugins
+    networks:
+      - flowsint_network
+    mem_limit: 2g
+    healthcheck:
+      test: ["CMD-SHELL", "set -eu\nauth=$${NEO4J_AUTH:?}\nuser=$${auth%%/*}\npassword=$${auth#*/}\nbody=$$(wget -q -O - --timeout=5 --tries=1 --auth-no-challenge --user=\"$$user\" --password=\"$$password\" --header='Content-Type: application/json' --post-data='{\"statement\":\"RETURN 1 AS ok\"}' http://127.0.0.1:7474/db/neo4j/query/v2)\ncompact=$$(printf '%s' \"$$body\" | tr -d '[:space:]')\nprintf '%s' \"$$compact\" | grep -Fq '\"fields\":[\"ok\"]'\nprintf '%s' \"$$compact\" | grep -Fq '\"values\":[[1]]'\nif printf '%s' \"$$compact\" | grep -Fq '\"errors\":'; then exit 1; fi\n"]
+      interval: 60s
+      start_interval: 10s
+      timeout: 10s
+      retries: 10
+      start_period: 90s
+
+  api:
+    image: ghcr.io/reconurge/flowsint-api@sha256:4236194243184e8b08fb154d0537503a134692f68db290dd4d4f19fced5dabcd
+    container_name: flowsint-api-tgn
+    restart: "no"
+    profiles: ["flowsint-manual"]
+    ports:
+      - "127.0.0.1:5001:5001"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    group_add:
+      - "0"
+    environment:
+      - DATABASE_URL=postgresql://${POSTGRES_USER:-flowsint}:${POSTGRES_PASSWORD:-flowsint}@postgres:5432/${POSTGRES_DB:-flowsint}
+      - NEO4J_URI_BOLT=bolt://neo4j:7687
+      - NEO4J_USERNAME=${NEO4J_USERNAME}
+      - NEO4J_PASSWORD=${NEO4J_PASSWORD}
+      - AUTH_SECRET=${AUTH_SECRET}
+      - MASTER_VAULT_KEY_V1=${MASTER_VAULT_KEY_V1}
+      - REDIS_URL=redis://redis:6379/0
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      neo4j:
+        condition: service_healthy
+    mem_limit: 768m
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:5001/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - flowsint_network
+
+  celery:
+    image: ghcr.io/reconurge/flowsint-api@sha256:4236194243184e8b08fb154d0537503a134692f68db290dd4d4f19fced5dabcd
+    container_name: flowsint-celery-tgn
+    restart: "no"
+    profiles: ["flowsint-manual"]
+    command:
+      [
+        "celery",
+        "-A",
+        "flowsint_core.core.celery",
+        "worker",
+        "--loglevel=info",
+        "--pool=threads",
+        "--concurrency=10",
+      ]
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    group_add:
+      - "0"
+    environment:
+      - DATABASE_URL=postgresql://${POSTGRES_USER:-flowsint}:${POSTGRES_PASSWORD:-flowsint}@postgres:5432/${POSTGRES_DB:-flowsint}
+      - NEO4J_URI_BOLT=bolt://neo4j:7687
+      - NEO4J_USERNAME=${NEO4J_USERNAME}
+      - NEO4J_PASSWORD=${NEO4J_PASSWORD}
+      - MASTER_VAULT_KEY_V1=${MASTER_VAULT_KEY_V1}
+      - REDIS_URL=redis://redis:6379/0
+      - SKIP_MIGRATIONS=true
+      - AUTH_SECRET=${AUTH_SECRET}
+    mem_limit: 1g
+    healthcheck:
+      test: ["CMD-SHELL", "celery -A flowsint_core.core.celery inspect ping -d celery@$$HOSTNAME || exit 1"]
+      interval: 60s
+      # Importing the Celery app in this pinned image takes ~20 s on Docker Desktop/WSL.
+      # A 10 s timeout killed a successful `inspect ping` and marked the ready worker unhealthy.
+      timeout: 30s
+      retries: 3
+      start_period: 30s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      neo4j:
+        condition: service_healthy
+      api:
+        condition: service_healthy
+    networks:
+      - flowsint_network
+
+  app:
+    image: ghcr.io/reconurge/flowsint-app@sha256:102b0548ae3f2732cb261a062511de419f2426cb950a891fa9265f2902f803a8
+    container_name: flowsint-app-tgn
+    restart: "no"
+    profiles: ["flowsint-manual"]
+    ports:
+      - "127.0.0.1:5173:8080"
+    networks:
+      - flowsint_network
+    mem_limit: 512m
+    depends_on:
+      api:
+        condition: service_healthy
+
+networks:
+  flowsint_network:
+    name: flowsint_tgn
+    driver: bridge
+
+volumes:
+  pg_data_tgn:
+  neo4j_data_tgn:
+  neo4j_logs_tgn:
+  neo4j_import_tgn:
+  neo4j_plugins_tgn:
