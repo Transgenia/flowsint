@@ -92,7 +92,7 @@ services:
       start_period: 90s
 
   api:
-    image: ghcr.io/reconurge/flowsint-api@sha256:4236194243184e8b08fb154d0537503a134692f68db290dd4d4f19fced5dabcd
+    image: ghcr.io/reconurge/flowsint-api@sha256:d481f2f0b066ec53e0a437f3dffe4b2f5a7866c0221dddaeeab3aba2b34ae58b
     container_name: flowsint-api-tgn
     restart: "no"
     profiles: ["flowsint-manual"]
@@ -100,6 +100,8 @@ services:
       - "127.0.0.1:5001:5001"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
+      # Parche propio sobre v1.2.13 (ver patches/README.md).
+      - ./patches/v1.2.13/template_enricher.py:/app/flowsint-core/src/flowsint_core/core/template_enricher.py:ro
     group_add:
       - "0"
     environment:
@@ -127,7 +129,7 @@ services:
       - flowsint_network
 
   celery:
-    image: ghcr.io/reconurge/flowsint-api@sha256:4236194243184e8b08fb154d0537503a134692f68db290dd4d4f19fced5dabcd
+    image: ghcr.io/reconurge/flowsint-api@sha256:d481f2f0b066ec53e0a437f3dffe4b2f5a7866c0221dddaeeab3aba2b34ae58b
     container_name: flowsint-celery-tgn
     restart: "no"
     profiles: ["flowsint-manual"]
@@ -143,6 +145,8 @@ services:
       ]
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
+      # Parche propio sobre v1.2.13 (ver patches/README.md).
+      - ./patches/v1.2.13/template_enricher.py:/app/flowsint-core/src/flowsint_core/core/template_enricher.py:ro
     group_add:
       - "0"
     environment:
