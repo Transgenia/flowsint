@@ -34,7 +34,7 @@ from allowlist_loader import (
 )
 from flowsint_client import (
     ApiError, FlowsintClient, check_http, check_tcp,
-    detect_seed_type, summarize_graph,
+    detect_seed_type, summarize_graph, summarize_logs,
 )
 import metrics
 import otel_bootstrap
@@ -194,7 +194,13 @@ def tool_status(p):
     limit = int(p.get("limit", 50))
     logs = CLIENT.call("GET", "/api/events/sketch/%s/logs" % sketch_id, query={"limit": limit})
     items = logs if isinstance(logs, list) else (logs.get("logs") or logs.get("data") or logs)
-    return {"sketch_id": sketch_id, "logs": items}
+    summary = summarize_logs(items)
+    return {"sketch_id": sketch_id,
+            "failure_count": summary["failure_count"],
+            "failures": summary["failures"],
+            "note": "COMPLETED does not mean data: a template run that hit an HTTP or parse "
+                    "error is still logged COMPLETED. Check failures.",
+            "logs": summary["logs"]}
 
 
 def tool_load_custom_templates_from_disk(p):
@@ -343,11 +349,13 @@ TOOLS = {
         ["enricher", "sketch_id", "node_id"]),
     "flowsint_get_graph": (
         tool_get_graph,
-        "Return the nodes + relationships of a sketch (summarized, truncated at 200).",
+        "Return the nodes + relationships of a sketch (summarized, truncated at 200). "
+        "Whois and certificate nodes carry a 'props' object with their infrastructure fields.",
         {"sketch_id": {"type": "string"}}, ["sketch_id"]),
     "flowsint_status": (
         tool_status,
-        "Return recent run logs / progress for a sketch.",
+        "Return recent run logs / progress for a sketch, plus 'failures': the runs that "
+        "produced no data even if logged COMPLETED. Credentials in logged URLs are redacted.",
         {"sketch_id": {"type": "string"}, "limit": {"type": "integer"}}, ["sketch_id"]),
     "flowsint_load_custom_templates_from_disk": (
         tool_load_custom_templates_from_disk,

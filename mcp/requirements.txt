@@ -1,0 +1,8 @@
+# Runtime dependencies of the flowsint MCP wrapper (stdio, Python 3.11+).
+# Pinned to the versions verified on the Transgenia host on 2026-12-01.
+PyYAML==6.0.3
+# OpenTelemetry is optional at runtime (otel_bootstrap/metrics degrade to no-op
+# when it is missing), but the deployed wrapper exports traces and metrics.
+opentelemetry-api==1.43.0
+opentelemetry-sdk==1.43.0
+opentelemetry-exporter-otlp-proto-http==1.43.0

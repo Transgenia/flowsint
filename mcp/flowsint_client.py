@@ -121,6 +121,49 @@ def detect_seed_type(seed):
     return "Organization"
 
 
+# Scalar properties worth exposing per node type (infrastructure facts only).
+# Keys are lowercased nodeType values. Email is deliberately absent from the
+# whois list: governance keeps personal contact data out of the summary.
+NODE_PROP_WHITELIST = {
+    "whois": ("registrar", "organization", "country", "city", "creation_date",
+              "expiration_date", "registry_domain_id"),
+    "sslcertificate": ("subject", "issuer", "valid_from", "valid_until", "is_valid",
+                       "is_expired", "is_self_signed", "is_wildcard", "san_domains",
+                       "signature_algorithm", "key_type", "key_size", "source"),
+}
+_PROP_STR_MAX = 200
+_PROP_LIST_MAX = 10
+
+
+def _clip(value):
+    """Return a compact JSON-safe copy of a scalar/list property, or None to skip it."""
+    if value is None or isinstance(value, dict):
+        return None
+    if isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, str):
+        return value[:_PROP_STR_MAX]
+    if isinstance(value, (list, tuple)):
+        items = [str(v)[:_PROP_STR_MAX] for v in value[:_PROP_LIST_MAX] if not isinstance(v, dict)]
+        return items or None
+    return str(value)[:_PROP_STR_MAX]
+
+
+def node_props(node):
+    """Whitelisted properties of a node, or None when its type exposes none."""
+    ntype = str(node.get("nodeType") or node.get("type") or "").lower().replace("_", "")
+    allowed = NODE_PROP_WHITELIST.get(ntype)
+    raw = node.get("nodeProperties")
+    if not allowed or not isinstance(raw, dict):
+        return None
+    out = {}
+    for key in allowed:
+        clipped = _clip(raw.get(key))
+        if clipped is not None:
+            out[key] = clipped
+    return out or None
+
+
 def summarize_graph(g):
     nodes = (g.get("nds") or g.get("nodes")) if isinstance(g, dict) else None
     rels = (g.get("rls") or g.get("relationships") or g.get("edges") or g.get("relations")) if isinstance(g, dict) else None
@@ -129,9 +172,13 @@ def summarize_graph(g):
     n_sum = []
     for n in nodes[:200]:
         if isinstance(n, dict):
-            n_sum.append({"id": n.get("id"),
-                          "label": n.get("nodeLabel") or n.get("label"),
-                          "type": n.get("nodeType") or n.get("type")})
+            item = {"id": n.get("id"),
+                    "label": n.get("nodeLabel") or n.get("label"),
+                    "type": n.get("nodeType") or n.get("type")}
+            props = node_props(n)
+            if props:
+                item["props"] = props
+            n_sum.append(item)
     r_sum = []
     for r in rels[:200]:
         if isinstance(r, dict):
@@ -140,6 +187,53 @@ def summarize_graph(g):
     return {"node_count": len(nodes), "relationship_count": len(rels),
             "nodes": n_sum, "relationships": r_sum,
             "truncated": len(nodes) > 200 or len(rels) > 200}
+
+
+# The template engine marks a run COMPLETED even when the HTTP call failed: it
+# logs the error as INFO and returns an empty result. These patterns surface it.
+_FAILURE_RE = re.compile(
+    r"HTTP error \d+|Failed to parse|Expected array response|Template enricher error|"
+    r"Template render error|SSRF|Request timeout|Unexpected error processing|"
+    r"Failed to map array item|errored:|Required vault secret",
+    re.IGNORECASE,
+)
+# httpx puts the requested URL, query string included, in its error text.
+_SECRET_QS_RE = re.compile(
+    r"((?:api_?key|apikey|access_?token|token|secret|password|key)=)[^&\s'\"\\]+",
+    re.IGNORECASE,
+)
+
+
+def redact_secrets(value):
+    """Mask credential-looking query-string values inside strings, recursively."""
+    if isinstance(value, str):
+        return _SECRET_QS_RE.sub(r"\1<redacted>", value)
+    if isinstance(value, dict):
+        return {k: redact_secrets(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [redact_secrets(v) for v in value]
+    return value
+
+
+def _log_message(item):
+    payload = item.get("payload") if isinstance(item, dict) else None
+    if isinstance(payload, dict):
+        return str(payload.get("message") or "")
+    return str(payload or "")
+
+
+def summarize_logs(items):
+    """Redact log items and list the ones that mean an enricher produced no data."""
+    items = redact_secrets(items if isinstance(items, list) else [])
+    failures = []
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        message = _log_message(it)
+        if str(it.get("type") or "").upper() == "FAILED" or _FAILURE_RE.search(message):
+            failures.append({"type": it.get("type"), "created_at": it.get("created_at"),
+                             "message": message[:300]})
+    return {"logs": items, "failure_count": len(failures), "failures": failures}
 
 
 def check_tcp(host, port, timeout=1.5):
