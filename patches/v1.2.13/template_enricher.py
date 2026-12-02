@@ -44,13 +44,15 @@ Example template:
 """
 
 import asyncio
+import logging
 import xml.etree.ElementTree as ET
 from typing import Any, Dict, List, Optional, Type, cast
+from urllib.parse import quote, quote_plus
 
 import httpx
 
 from flowsint_core.core.enricher_base import Enricher
-from flowsint_core.core.logger import Logger
+from flowsint_core.core.logger import Logger as _UpstreamLogger
 from flowsint_core.core.vault import VaultProtocol
 from flowsint_core.templates.loader.yaml_loader import (
     SSRFError,
@@ -64,6 +66,48 @@ from flowsint_core.templates.types import (
     params_schema_from_secrets,
 )
 from flowsint_types import FlowsintType, get_type
+
+# TRANSGENIA PATCH: keep vault secrets out of every log.
+# 1. httpx logs each request line at INFO, query string included, so a template
+#    that sends its key as a query parameter wrote the key to the worker log.
+# 2. httpx also puts the requested URL in its error text, which the engine
+#    stores in the sketch log. Mask every resolved secret before logging.
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
+
+_SECRET_VALUES: set[str] = set()
+_MIN_SECRET_LEN = 6
+
+
+def register_secret(value: Any) -> None:
+    """Remember a secret value (and its URL-encoded forms) so logs can mask it."""
+    text = str(value) if value is not None else ""
+    if len(text) < _MIN_SECRET_LEN:
+        return
+    _SECRET_VALUES.update({text, quote(text, safe=""), quote_plus(text)})
+
+
+def redact_text(text: Any) -> Any:
+    """Replace every registered secret value found in a string."""
+    if not isinstance(text, str) or not _SECRET_VALUES:
+        return text
+    for secret in sorted(_SECRET_VALUES, key=len, reverse=True):
+        if secret in text:
+            text = text.replace(secret, "<redacted>")
+    return text
+
+
+class Logger:
+    """Drop-in for the upstream Logger that masks secrets in info messages."""
+
+    @staticmethod
+    def info(sketch_id: Any, payload: Any) -> Any:
+        if isinstance(payload, dict) and "message" in payload:
+            payload = {**payload, "message": redact_text(payload["message"])}
+        return _UpstreamLogger.info(sketch_id, payload)
+
+    def __getattr__(self, name: str) -> Any:  # pragma: no cover - parity helper
+        return getattr(_UpstreamLogger, name)
 
 
 class TemplateEnricherError(Exception):
@@ -144,6 +188,7 @@ class TemplateEnricher(Enricher):
             value = self.get_secret(secret.name)
             if value is not None:
                 self._resolved_secrets[f"secrets.{secret.name}"] = value
+                register_secret(value)  # TRANSGENIA PATCH: mask it in logs
             elif secret.required:
                 raise TemplateEnricherError(
                     f"Required secret '{secret.name}' not found in vault"
